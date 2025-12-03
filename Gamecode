@@ -1,0 +1,477 @@
+#include <iostream>
+#include <vector>
+#include <random>
+#include hrono>
+#include <algorithm>
+
+using namespace std;
+
+// Constantes
+const int GRID_ROWS = 20;
+const int GRID_COLS = 20;
+const int MAX_TOWERS = 5;
+const int TOTAL_WAVES = 5;
+const int ENEMIES_PER_WAVE = 10;
+const int CASTLE_START_HEALTH = 100;
+
+// Emoji-symbolen
+const string CASTLE_EMOJI = "🏰";
+const string TOWER_EMOJI  = "🔫";
+const string ENEMY_EMOJI  = "👾";
+const string EMPTY_EMOJI  = "▢";
+
+// Forward declarations
+struct Tower;
+struct Enemy;
+struct Castle;
+struct GameStats;
+class Grid;
+class AIController;
+class Game;
+
+// Hulpfunctie: random generator
+int randomInt(int minVal, int maxVal) {
+    static mt19937 rng(
+        (unsigned)chrono::high_resolution_clock::now().time_since_epoch().count()
+    );
+    uniform_int_distribution<int> dist(minVal, maxVal);
+    return dist(rng);
+}
+
+// =====================
+// Structs / Classes
+// =====================
+
+struct Castle {
+    int row;
+    int col;
+    int health;
+
+    Castle() : row(GRID_ROWS - 1), col(GRID_COLS / 2), health(CASTLE_START_HEALTH) {}
+
+    void takeDamage(int amount) {
+        health -= amount;
+        if (health < 0) health = 0;
+    }
+
+    bool isDestroyed() const {
+        return health <= 0;
+    }
+};
+
+struct Tower {
+    int row;
+    int col;
+    int range;
+    int damage;
+
+    Tower(int r = 0, int c = 0, int range_ = 2, int dmg = 1)
+        : row(r), col(c), range(range_), damage(dmg) {}
+
+    bool isInRange(int er, int ec) const {
+        return abs(row - er) <= range && abs(col - ec) <= range;
+    }
+};
+
+struct Enemy {
+    int row;
+    int col;
+    int health;
+    int speed;
+    bool alive;
+
+    Enemy(int r = 0, int c = 0, int h = 3, int s = 1)
+        : row(r), col(c), health(h), speed(s), alive(true) {}
+
+    bool reachedCastleRow(const Castle &castle) const {
+        return row == castle.row;
+    }
+};
+
+struct GameStats {
+    int enemiesDestroyed;
+    int playerScore;
+    int totalWaves;
+
+    GameStats() : enemiesDestroyed(0), playerScore(0), totalWaves(TOTAL_WAVES) {}
+
+    void enemyKilled() {
+        enemiesDestroyed++;
+    }
+
+    void addScore(int points) {
+        playerScore += points;
+    }
+};
+
+class Grid {
+public:
+    Grid() {
+        cells.assign(GRID_ROWS, vector<string>(GRID_COLS, EMPTY_EMOJI));
+    }
+
+    void reset() {
+        for (int r = 0; r < GRID_ROWS; ++r) {
+            for (int c = 0; c < GRID_COLS; ++c) {
+                cells[r][c] = EMPTY_EMOJI;
+            }
+        }
+    }
+
+    void placeCastle(const Castle &castle) {
+        cells[castle.row][castle.col] = CASTLE_EMOJI;
+    }
+
+    void placeTowers(const vector<Tower> &towers) {
+        for (const auto &t : towers) {
+            cells[t.row][t.col] = TOWER_EMOJI;
+        }
+    }
+
+    void placeEnemies(const vector<Enemy> &enemies) {
+        for (const auto &e : enemies) {
+            if (e.alive && inBounds(e.row, e.col)) {
+                cells[e.row][e.col] = ENEMY_EMOJI;
+            }
+        }
+    }
+
+    void draw() const {
+        for (int r = 0; r < GRID_ROWS; ++r) {
+            for (int c = 0; c < GRID_COLS; ++c) {
+                cout << cells[r][c];
+                if (c < GRID_COLS - 1) cout << " ";
+            }
+            cout << "\n";
+        }
+    }
+
+    static bool inBounds(int r, int c) {
+        return r >= 0 && r < GRID_ROWS && c >= 0 && c < GRID_COLS;
+    }
+
+private:
+    vector<vector<string>> cells;
+};
+
+class AIController {
+public:
+    int currentWave;
+    int enemiesPerWave;
+    int enemiesSpawnedInWave;
+    int baseEnemyHealth;
+
+    AIController()
+        : currentWave(1),
+          enemiesPerWave(ENEMIES_PER_WAVE),
+          enemiesSpawnedInWave(0),
+          baseEnemyHealth(3) {}
+
+    void startNextWave(const GameStats &stats) {
+        if (currentWave >= TOTAL_WAVES) return;
+
+        // Adaptieve moeilijkheid: als score hoog genoeg is, maak enemies sterker
+        // if (player_score >= wave_number * 80) enemy_health++;
+        if (stats.playerScore >= currentWave * 80) {
+            baseEnemyHealth++;
+        }
+
+        currentWave++;
+        enemiesSpawnedInWave = 0;
+    }
+
+    bool canSpawnMore() const {
+        return enemiesSpawnedInWave < enemiesPerWave && currentWave <= TOTAL_WAVES;
+    }
+
+    Enemy spawnEnemy(const vector<Enemy> &enemiesOnBoard,
+                     const vector<Tower> &towers) {
+        int attempts = 0;
+        int col = 0;
+
+        auto isColumnOccupiedAtTop = [&](int c) {
+            for (const auto &e : enemiesOnBoard) {
+                if (e.alive && e.row == 0 && e.col == c) return true;
+            }
+            return false;
+        };
+
+        auto isColumnNearTowers = [&](int c) {
+            for (const auto &t : towers) {
+                if (abs(t.col - c) < 3) return true; // horizontale afstand < 3
+            }
+            return false;
+        };
+
+        // Eerst proberen: kolom die niet bezet is en niet dicht bij towers
+        while (attempts < 30) {
+            col = randomInt(0, GRID_COLS - 1);
+            if (!isColumnOccupiedAtTop(col) && !isColumnNearTowers(col)) {
+                break;
+            }
+            attempts++;
+        }
+
+        // Fallback: willekeurige kolom die alleen enemy‑vrij is
+        if (attempts >= 30) {
+            for (int c = 0; c < GRID_COLS; ++c) {
+                if (!isColumnOccupiedAtTop(c)) {
+                    col = c;
+                    break;
+                }
+            }
+        }
+
+        Enemy e(0, col, baseEnemyHealth, 1);
+        enemiesSpawnedInWave++;
+        return e;
+    }
+};
+
+class Game {
+public:
+    Game()
+        : gameOver(false) {}
+
+    void setup() {
+        // Castle staat al goed in constructor
+        placeTowersFromUser();
+    }
+
+    void run() {
+        while (!gameOver) {
+            processTurn();
+        }
+        showSummary();
+    }
+
+private:
+    Grid grid;
+    Castle castle;
+    vector<Tower> towers;
+    vector<Enemy> enemies;
+    AIController ai;
+    GameStats stats;
+    bool gameOver;
+
+    bool cellHasTower(int r, int c) const {
+        for (const auto &t : towers) {
+            if (t.row == r && t.col == c) return true;
+        }
+        return false;
+    }
+
+    bool cellHasEnemy(int r, int c) const {
+        for (const auto &e : enemies) {
+            if (e.alive && e.row == r && e.col == c) return true;
+        }
+        return false;
+    }
+
+    void placeTowersFromUser() {
+        int n;
+        cout << "Hoeveel torens wil je plaatsen? (0-" << MAX_TOWERS << "): ";
+        cin >> n;
+        if (n < 0) n = 0;
+        if (n > MAX_TOWERS) n = MAX_TOWERS;
+
+        cout << "Gebruik 0-based indices (rij 0-19, kolom 0-19).\n";
+        cout << "Torens mogen niet in de bovenste 2 rijen en niet op het kasteel.\n";
+
+        for (int i = 0; i < n; ++i) {
+            while (true) {
+                int r, c;
+                cout << "Tower " << (i + 1) << " rij: ";
+                cin >> r;
+                cout << "Tower " << (i + 1) << " kolom: ";
+                cin >> c;
+
+                if (!Grid::inBounds(r, c)) {
+                    cout << "Ongeldige positie (buiten grid).\n";
+                    continue;
+                }
+                if (r < 2) {
+                    cout << "Torens mogen niet in de bovenste 2 rijen.\n";
+                    continue;
+                }
+                if (r == castle.row && c == castle.col) {
+                    cout << "Torens mogen niet op het kasteel.\n";
+                    continue;
+                }
+                if (cellHasTower(r, c)) {
+                    cout << "Daar staat al een toren.\n";
+                    continue;
+                }
+
+                towers.emplace_back(r, c, 2, 1);
+                break;
+            }
+        }
+    }
+
+    void moveEnemies() {
+        for (auto &e : enemies) {
+            if (!e.alive) continue;
+
+            for (int s = 0; s < e.speed; ++s) {
+                if (!e.alive) break;
+
+                int targetRow = e.row + 1;
+                int targetCol = e.col;
+
+                auto canMoveTo = [&](int r, int c) {
+                    if (!Grid::inBounds(r, c)) return false;
+                    if (cellHasTower(r, c)) return false;
+                    // Enemy mag over andere enemies niet heen "stacken"
+                    if (cellHasEnemy(r, c)) return false;
+                    return true;
+                };
+
+                bool moved = false;
+                // Probeer recht naar beneden
+                if (canMoveTo(targetRow, targetCol)) {
+                    e.row = targetRow;
+                    moved = true;
+                } else {
+                    // Probeer diagonaal links
+                    if (canMoveTo(targetRow, targetCol - 1)) {
+                        e.row = targetRow;
+                        e.col = targetCol - 1;
+                        moved = true;
+                    }
+                    // Probeer diagonaal rechts
+                    else if (canMoveTo(targetRow, targetCol + 1)) {
+                        e.row = targetRow;
+                        e.col = targetCol + 1;
+                        moved = true;
+                    }
+                }
+
+                if (!moved) {
+                    // Vast, geen beweging
+                    break;
+                }
+
+                // Check castle hit
+                if (e.reachedCastleRow(castle) && e.col == castle.col) {
+                    castle.takeDamage(10);
+                    e.alive = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    void towersAttack() {
+        // Damage verzamelen
+        for (auto &e : enemies) {
+            if (!e.alive) continue;
+            int totalDamage = 0;
+            for (const auto &t : towers) {
+                if (t.isInRange(e.row, e.col)) {
+                    totalDamage += t.damage;
+                }
+            }
+            e.health -= totalDamage;
+            if (e.health <= 0) {
+                e.alive = false;
+                stats.enemyKilled();
+                stats.addScore(10);
+            }
+        }
+    }
+
+    void cleanupEnemies() {
+        enemies.erase(
+            remove_if(enemies.begin(), enemies.end(),
+                      [](const Enemy &e) { return !e.alive; }),
+            enemies.end()
+        );
+    }
+
+    bool allWavesDoneAndNoEnemies() const {
+        return (ai.currentWave >= TOTAL_WAVES &&
+                ai.enemiesSpawnedInWave >= ai.enemiesPerWave &&
+                enemies.empty());
+    }
+
+    void updateGridAndPrint() {
+        grid.reset();
+        grid.placeCastle(castle);
+        grid.placeTowers(towers);
+        grid.placeEnemies(enemies);
+        grid.draw();
+        printStatus();
+    }
+
+    void printStatus() const {
+        cout << "Wave: " << ai.currentWave << "/" << TOTAL_WAVES
+             << " | Enemies in huidige wave gespawned: "
+             << ai.enemiesSpawnedInWave << "/" << ai.enemiesPerWave << "\n";
+        cout << "Enemies destroyed: " << stats.enemiesDestroyed
+             << " | Score: " << stats.playerScore
+             << " | Castle health: " << castle.health << "\n";
+        cout << "------------------------------\n";
+    }
+
+    void processTurn() {
+        if (castle.isDestroyed()) {
+            gameOver = true;
+            return;
+        }
+
+        // Spawn enemy (max 1 per turn) als mogelijk
+        if (ai.canSpawnMore() && !castle.isDestroyed()) {
+            Enemy e = ai.spawnEnemy(enemies, towers);
+            enemies.push_back(e);
+        }
+
+        // Enemy movement
+        moveEnemies();
+
+        // Tower attacks
+        towersAttack();
+
+        // Cleanup dode enemies
+        cleanupEnemies();
+
+        // Check game state
+        if (castle.isDestroyed()) {
+            gameOver = true;
+        } else if (allWavesDoneAndNoEnemies()) {
+            gameOver = true;
+        } else {
+            // Als huidige wave klaar is (alles gespawned en geen enemies meer),
+            // start volgende wave
+            if (!ai.canSpawnMore() && enemies.empty() && ai.currentWave < TOTAL_WAVES) {
+                ai.startNextWave(stats);
+            }
+        }
+
+        // Grid tekenen
+        updateGridAndPrint();
+    }
+
+    void showSummary() const {
+        cout << "\nGAME OVER\n";
+        cout << "Player Score: " << stats.playerScore << "\n";
+        cout << "Enemies Destroyed: " << stats.enemiesDestroyed << "\n";
+        cout << "Castle Health: " << castle.health << "\n";
+        cout << "Winner: ";
+        if (castle.isDestroyed()) {
+            cout << "AI\n";
+        } else {
+            cout << "Player\n";
+        }
+    }
+};
+
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+
+    Game game;
+    game.setup();
+    game.run();
+    return 0;
+}
